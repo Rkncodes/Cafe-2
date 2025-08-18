@@ -6,6 +6,7 @@ import com.formdev.flatlaf.FlatLightLaf;
 import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
+import javax.swing.border.LineBorder;
 import java.awt.*;
 import java.awt.event.ItemEvent;
 import java.awt.image.BufferedImage;
@@ -15,23 +16,47 @@ import java.util.List;
 import java.util.*;
 import java.util.regex.Pattern;
 
+// --- MongoDB ---
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.FindIterable;
+import com.mongodb.client.model.UpdateOptions;
+import org.bson.Document;
+// --- Dates for analytics filtering ---
+import java.time.LocalDate;
+import java.time.temporal.WeekFields;
+
+
 /**
- * ModernCafeUI (Improved)
- * - Dark/Light mode toggle (FlatLaf)
- * - Clear Cart button
- * - Consistent small button styling for +/-/remove
- * - Cached, high-quality image scaling
- * - Centralized constants (TAX_RATE, MAX_TABLES, LOCALE)
- * - Robust null/error handling on DAO operations
- * - Checkout form validation (basic name/phone)
- * - Single invoice dialog builder
- * - Table number display kept in sync after checkout
+ * ModernCafeUI (Improved + Mongo Analytics)
  */
 public class ModernCafeUI extends JFrame {
+
     // ---- Constants ----
     private static final double TAX_RATE = 0.10;           // 10% tax
-    private static final int MAX_TABLES = 50;              // allow more tables for scalability
+    private static final int MAX_TABLES = 50;
     private static final Locale CURRENCY_LOCALE = new Locale("en", "IN");
+
+    // Mongo constants
+    private static final String MONGO_URI = "mongodb://localhost:27017";
+    private static final String DB_NAME = "cafe_db";
+    private static final String ANALYTICS_COL = "analytics"; // {date: "YYYY-MM-DD", revenue: <double>}
+
+    // ---- Analytics UI/State ----
+    private JPanel analyticsPanel;
+    private JLabel revenueLabel, ordersLabel, avgOrderLabel;
+    private JPanel chartPanel;
+
+    private double totalRevenue = 0.0;
+    private int totalOrders = 0;
+    private final Map<String, Double> dailyEarnings = new LinkedHashMap<>();
+    // track number of orders per day (YYYY-MM-DD -> count)
+private final Map<String, Integer> dailyOrders = new LinkedHashMap<>();
+
+    private JComboBox<String> filterCombo;
+
 
     // ---- UI State ----
     private JTextField searchField;
@@ -48,14 +73,13 @@ public class ModernCafeUI extends JFrame {
     private CartManager cartManager;
     private JPanel cartItemsPanel;
     private JLabel totalLabel;
-    private JLabel tableLabel; // reflects current table number in header
+    private JLabel tableLabel;
     private JButton clearCartBtn;
 
     // ---- Caching ----
-    private final Map<String, ImageIcon> imageCache = new HashMap<>(); // key: path@WxH
+    private final Map<String, ImageIcon> imageCache = new HashMap<>();
 
     public ModernCafeUI() {
-        // Default to Light theme (toggle allows switching)
         FlatLightLaf.setup();
 
         productDAO = new ProductDAO();
@@ -71,6 +95,10 @@ public class ModernCafeUI extends JFrame {
         add(createTopBar(), BorderLayout.NORTH);
         add(createCenterPanel(), BorderLayout.CENTER);
         add(createCartPanel(), BorderLayout.EAST);
+       
+        createAnalyticsPanel();    
+        // Load analytics from MongoDB on startup
+        loadAnalyticsFromMongo();
 
         reloadProducts(null, null);
         refreshCartUI();
@@ -105,25 +133,25 @@ public class ModernCafeUI extends JFrame {
 
         JPanel rightPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
 
-        // Theme toggle
         themeToggle = new JToggleButton("🌙 Dark Mode");
         themeToggle.setFocusPainted(false);
-        themeToggle.addItemListener(ev -> {
-            boolean dark = ev.getStateChange() == ItemEvent.SELECTED;
-            switchTheme(dark);
-        });
+        themeToggle.addItemListener(ev -> switchTheme(ev.getStateChange() == ItemEvent.SELECTED));
         rightPanel.add(themeToggle);
 
         JButton refreshBtn = createSecondaryButton("🔄 Refresh");
         refreshBtn.addActionListener(e -> reloadProducts(getCurrentSearchQuery(), getCurrentCategoryFilter()));
         rightPanel.add(refreshBtn);
+        
+        JButton analyticsBtn = createSecondaryButton("📊 Analytics");
+analyticsBtn.addActionListener(e -> showAnalyticsPopup());
+rightPanel.add(analyticsBtn);
+
 
         JButton add = createPrimaryButton("➕ Add Product");
         add.addActionListener(e -> openAddProductDialog());
         rightPanel.add(add);
 
         top.add(rightPanel, BorderLayout.EAST);
-
         return top;
     }
 
@@ -167,7 +195,6 @@ public class ModernCafeUI extends JFrame {
         ));
         cart.setBackground(new Color(245, 245, 245));
 
-        // Header with icon and title
         JPanel headerPanel = new JPanel(new BorderLayout());
         JLabel title = new JLabel("🛒 Order Summary");
         title.setFont(new Font("SansSerif", Font.BOLD, 22));
@@ -181,7 +208,6 @@ public class ModernCafeUI extends JFrame {
 
         cart.add(headerPanel, BorderLayout.NORTH);
 
-        // Cart items
         cartItemsPanel = new JPanel();
         cartItemsPanel.setLayout(new BoxLayout(cartItemsPanel, BoxLayout.Y_AXIS));
         cartItemsPanel.setBorder(new EmptyBorder(10, 0, 10, 0));
@@ -191,7 +217,6 @@ public class ModernCafeUI extends JFrame {
         scroll.getVerticalScrollBar().setUnitIncrement(16);
         cart.add(scroll, BorderLayout.CENTER);
 
-        // Footer
         JPanel footerPanel = new JPanel(new BorderLayout(10, 10));
         footerPanel.setBorder(new EmptyBorder(10, 0, 0, 0));
 
@@ -225,6 +250,346 @@ public class ModernCafeUI extends JFrame {
 
         return cart;
     }
+
+    // -----------------------------
+    // Compact, beautified analytics panel
+    // -----------------------------
+    private JComponent createAnalyticsPanel() {
+        analyticsPanel = new JPanel(new BorderLayout(5, 5));
+        analyticsPanel.setBorder(new EmptyBorder(8, 8, 8, 8));
+        analyticsPanel.setBackground(new Color(245, 247, 250)); // light gray-blue
+
+        JLabel header = new JLabel("📊 Analytics");
+        header.setFont(new Font("SansSerif", Font.BOLD, 14));
+        header.setForeground(new Color(60, 60, 60));
+        analyticsPanel.add(header, BorderLayout.NORTH);
+
+        JPanel metricsPanel = new JPanel(new GridLayout(1, 3, 8, 0));
+        metricsPanel.setOpaque(false);
+
+        revenueLabel = createMetricCard("Revenue", "₹0.00", new Color(0, 180, 100));
+        ordersLabel = createMetricCard("Orders", "0", new Color(70, 130, 180));
+        avgOrderLabel = createMetricCard("Avg Order", "₹0.00", new Color(200, 60, 80));
+
+        metricsPanel.add(revenueLabel.getParent());
+        metricsPanel.add(ordersLabel.getParent());
+        metricsPanel.add(avgOrderLabel.getParent());
+
+        analyticsPanel.add(metricsPanel, BorderLayout.CENTER);
+
+        chartPanel = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+
+                Graphics2D g2 = (Graphics2D) g;
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+                int w = getWidth() - 40;
+                int h = getHeight() - 30;
+                int x = 20, y = getHeight() - 20;
+
+                if (dailyEarnings.isEmpty()) {
+                    g2.setColor(Color.GRAY);
+                    g2.drawString("No data yet...", x, y - h / 2);
+                    return;
+                }
+
+                double max = dailyEarnings.values().stream().mapToDouble(Double::doubleValue).max().orElse(1.0);
+                int barWidth = Math.max(25, w / dailyEarnings.size());
+
+                int i = 0;
+                for (Map.Entry<String, Double> entry : dailyEarnings.entrySet()) {
+                    int barHeight = (int) ((entry.getValue() / max) * (h - 10));
+                    int barX = x + i * barWidth;
+                    int barY = y - barHeight;
+
+                    g2.setColor(new Color(100, 149, 237));
+                    g2.fillRoundRect(barX, barY, barWidth - 8, barHeight, 8, 8);
+
+                    g2.setColor(Color.DARK_GRAY);
+                    g2.setFont(new Font("SansSerif", Font.PLAIN, 10));
+                    g2.drawString(entry.getKey(), barX, y + 12);
+
+                    i++;
+                }
+            }
+        };
+        chartPanel.setPreferredSize(new Dimension(0, 120)); // compact
+        chartPanel.setBackground(new Color(245, 247, 250));
+        analyticsPanel.add(chartPanel, BorderLayout.SOUTH);
+
+        return analyticsPanel;
+    }
+
+    // Small helper: create metric "card"
+    private JLabel createMetricCard(String title, String value, Color color) {
+        JPanel card = new JPanel(new BorderLayout());
+        card.setBorder(BorderFactory.createCompoundBorder(
+                new LineBorder(new Color(220, 220, 220), 1, true),
+                new EmptyBorder(6, 8, 6, 8)
+        ));
+        card.setBackground(Color.WHITE);
+        card.setOpaque(true);
+
+        JLabel titleLabel = new JLabel(title);
+        titleLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        titleLabel.setForeground(new Color(100, 100, 100));
+
+        JLabel valueLabel = new JLabel(value);
+        valueLabel.setFont(new Font("SansSerif", Font.BOLD, 14));
+        valueLabel.setForeground(color);
+
+        card.add(titleLabel, BorderLayout.NORTH);
+        card.add(valueLabel, BorderLayout.CENTER);
+
+        return valueLabel; // parent is the card
+    }
+
+    // ---- Update analytics (session) + persist to Mongo ----
+    private void updateAnalytics(double orderValue) {
+        totalRevenue += orderValue;
+        totalOrders++;
+        double avg = totalRevenue / totalOrders;
+
+        revenueLabel.setText("Revenue: " + NumberFormat.getCurrencyInstance(CURRENCY_LOCALE).format(totalRevenue));
+  
+
+        String today = java.time.LocalDate.now().toString();
+        dailyEarnings.put(today, dailyEarnings.getOrDefault(today, 0.0) + orderValue);
+
+        chartPanel.repaint();
+
+        // persist for next launches
+        saveAnalyticsToMongo(orderValue);
+    }
+
+    // ---- Persist today's revenue delta in Mongo (upsert) ----
+   private void saveAnalyticsToMongo(double orderValue) {
+    try (MongoClient client = MongoClients.create(MONGO_URI)) {
+        MongoDatabase db = client.getDatabase(DB_NAME);
+        MongoCollection<Document> col = db.getCollection(ANALYTICS_COL);
+
+        String today = java.time.LocalDate.now().toString();
+        // increment both revenue and orders
+        col.updateOne(
+                new Document("date", today),
+ new Document("$inc", new Document("revenue", orderValue).append("orders", 1)),
+                 new UpdateOptions().upsert(true)
+        );
+    } catch (Exception ex) {
+        ex.printStackTrace();
+        JOptionPane.showMessageDialog(this, "Warning: failed to save analytics: " + ex.getMessage());
+    }
+}
+
+    // ---- Load analytics on startup from Mongo ----
+    private void loadAnalyticsFromMongo() {
+    dailyEarnings.clear();
+    dailyOrders.clear();
+    totalRevenue = 0;
+    totalOrders = 0;
+
+    try (MongoClient client = MongoClients.create(MONGO_URI)) {
+        MongoDatabase db = client.getDatabase(DB_NAME);
+        MongoCollection<Document> col = db.getCollection(ANALYTICS_COL);
+
+        FindIterable<Document> docs = col.find().sort(new Document("date", 1));
+        for (Document d : docs) {
+            String date = d.getString("date");
+            double revenue = d.getDouble("revenue");
+            int orders = d.containsKey("orders") ? d.getInteger("orders") : 1;
+
+
+            dailyEarnings.put(date, revenue);
+            dailyOrders.put(date, orders);
+
+            totalRevenue += revenue;
+            totalOrders += orders; // accumulate actual order counts
+        }
+
+        double avg = totalOrders > 0 ? totalRevenue / totalOrders : 0;
+
+        revenueLabel.setText("Revenue: " + NumberFormat.getCurrencyInstance(CURRENCY_LOCALE).format(totalRevenue));
+        ordersLabel.setText("Orders: " + totalOrders);
+        avgOrderLabel.setText("Avg Order: " + NumberFormat.getCurrencyInstance(CURRENCY_LOCALE).format(avg));
+        chartPanel.repaint();
+
+    } catch (Exception ex) {
+        ex.printStackTrace();
+        JOptionPane.showMessageDialog(this, "Failed to load analytics: " + ex.getMessage());
+    }
+}
+
+    // -----------------------------
+// Analytics popup + helpers
+// -----------------------------
+private void showAnalyticsPopup() {
+    JDialog dialog = new JDialog(this, "📊 Cafe Analytics", true);
+    dialog.setSize(720, 480);
+    dialog.setLocationRelativeTo(this);
+
+    JPanel root = new JPanel(new BorderLayout(10, 10));
+    root.setBorder(new EmptyBorder(12, 12, 12, 12));
+
+    // Header (title + filter)
+    JLabel title = new JLabel("📊 Cafe Analytics Dashboard");
+    title.setFont(new Font("SansSerif", Font.BOLD, 20));
+
+    JPanel header = new JPanel(new BorderLayout());
+    header.add(title, BorderLayout.WEST);
+
+    JPanel filterPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+    String[] options = {"Today", "This Week", "This Month", "All Time"};
+    JComboBox<String> localFilterCombo = new JComboBox<>(options);
+    localFilterCombo.setSelectedIndex(3); // All Time
+    filterPanel.add(new JLabel("Filter:"));
+    filterPanel.add(localFilterCombo);
+    header.add(filterPanel, BorderLayout.EAST);
+
+    root.add(header, BorderLayout.NORTH);
+
+    // Metrics (local labels so we don't re-parent your bottom panel labels)
+    JLabel revL = new JLabel();
+    revL.setFont(new Font("SansSerif", Font.BOLD, 16));
+    revL.setForeground(new Color(0, 128, 0));
+
+    JLabel ordL = new JLabel();
+    ordL.setFont(new Font("SansSerif", Font.BOLD, 16));
+    ordL.setForeground(new Color(30, 144, 255));
+
+    JLabel avgL = new JLabel();
+    avgL.setFont(new Font("SansSerif", Font.BOLD, 16));
+    avgL.setForeground(new Color(220, 53, 69));
+
+    JPanel metrics = new JPanel(new GridLayout(1, 3, 12, 0));
+    metrics.add(revL);
+    metrics.add(ordL);
+    metrics.add(avgL);
+
+    // Chart panel (local; draws from a clientProperty "data")
+    JPanel popupChartPanel = new JPanel() {
+        @Override
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            @SuppressWarnings("unchecked")
+            Map<String, Double> data = (Map<String, Double>) getClientProperty("data");
+
+            Graphics2D g2 = (Graphics2D) g;
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+            int w = getWidth() - 40;
+            int h = getHeight() - 40;
+            int x = 20, y = getHeight() - 20;
+
+            if (data == null || data.isEmpty()) {
+                g2.setColor(Color.GRAY);
+                g2.drawString("No data for selected range.", x, y - h / 2);
+                return;
+            }
+
+            double max = data.values().stream().mapToDouble(Double::doubleValue).max().orElse(1.0);
+            int count = data.size();
+            int barWidth = Math.max(25, w / count);
+
+            int i = 0;
+            for (Map.Entry<String, Double> e : data.entrySet()) {
+                int barHeight = (int) ((e.getValue() / max) * (h - 10));
+                int barX = x + i * barWidth;
+                int barY = y - barHeight;
+
+                g2.setColor(new Color(100, 149, 237));
+                g2.fillRoundRect(barX, barY, barWidth - 8, barHeight, 8, 8);
+
+                g2.setColor(Color.DARK_GRAY);
+                g2.setFont(new Font("SansSerif", Font.PLAIN, 10));
+                g2.drawString(e.getKey(), barX, y + 12);
+
+                i++;
+            }
+        }
+    };
+    popupChartPanel.setPreferredSize(new Dimension(0, 240));
+    popupChartPanel.setBackground(new Color(245, 247, 250));
+
+    JPanel center = new JPanel(new BorderLayout(8, 8));
+    center.add(metrics, BorderLayout.NORTH);
+    center.add(popupChartPanel, BorderLayout.CENTER);
+
+    root.add(center, BorderLayout.CENTER);
+
+    // Footer (Close)
+    JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+    JButton closeBtn = createDangerButton("Close");
+    closeBtn.addActionListener(e -> dialog.dispose());
+    footer.add(closeBtn);
+    root.add(footer, BorderLayout.SOUTH);
+
+    dialog.setContentPane(root);
+
+    // Hook up filter -> refresh
+    localFilterCombo.addActionListener(e ->
+            refreshAnalyticsPopup((String) localFilterCombo.getSelectedItem(), revL, ordL, avgL, popupChartPanel)
+    );
+
+    // Initial paint
+    refreshAnalyticsPopup("All Time", revL, ordL, avgL, popupChartPanel);
+
+    dialog.setVisible(true);
+}
+
+private void refreshAnalyticsPopup(String filter, JLabel revL, JLabel ordL, JLabel avgL, JPanel chart) {
+    Map<String, Double> data = getFilteredEarnings(filter);
+
+    double revenue = data.values().stream().mapToDouble(Double::doubleValue).sum();
+    int orders = data.keySet().stream()
+                 .mapToInt(date -> dailyOrders.getOrDefault(date, 0))
+                 .sum();
+
+    double avg = orders > 0 ? revenue / orders : 0.0;
+
+    NumberFormat nf = NumberFormat.getCurrencyInstance(CURRENCY_LOCALE);
+    revL.setText("Revenue: " + nf.format(revenue));
+    
+
+    chart.putClientProperty("data", data);
+    chart.repaint();
+}
+
+private Map<String, Double> getFilteredEarnings(String filter) {
+    Map<String, Double> result = new LinkedHashMap<>();
+    LocalDate today = LocalDate.now();
+    WeekFields wf = WeekFields.of(Locale.getDefault());
+    int thisWeek = today.get(wf.weekOfWeekBasedYear());
+    int thisWeekYear = today.get(wf.weekBasedYear());
+
+    for (Map.Entry<String, Double> e : dailyEarnings.entrySet()) {
+        try {
+            LocalDate d = LocalDate.parse(e.getKey()); // keys are YYYY-MM-DD
+            boolean include;
+            switch (filter) {
+                case "Today":
+                    include = d.equals(today);
+                    break;
+                case "This Week":
+                    include = d.get(wf.weekOfWeekBasedYear()) == thisWeek &&
+                              d.get(wf.weekBasedYear()) == thisWeekYear;
+                    break;
+                case "This Month":
+                    include = d.getYear() == today.getYear() && d.getMonth() == today.getMonth();
+                    break;
+                default: // "All Time"
+                    include = true;
+            }
+            if (include) {
+                result.put(e.getKey(), e.getValue());
+            }
+        } catch (Exception ignore) {
+            // ignore malformed dates in DB, if any
+        }
+    }
+    return result;
+}
 
     // -----------------------------
     // Buttons
@@ -441,7 +806,6 @@ public class ModernCafeUI extends JFrame {
         JPanel itemRow = new JPanel(new BorderLayout(8, 5));
         itemRow.setBorder(BorderFactory.createEmptyBorder(5, 0, 5, 0));
 
-        // Left: optional tiny image + name & unit price
         JPanel leftPanel = new JPanel(new BorderLayout(6, 0));
         leftPanel.setOpaque(false);
 
@@ -461,7 +825,6 @@ public class ModernCafeUI extends JFrame {
         leftPanel.add(namePrice, BorderLayout.CENTER);
         itemRow.add(leftPanel, BorderLayout.WEST);
 
-        // Center: qty controls
         JPanel qtyPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 5, 0));
         JButton minusBtn = createSmallIconButton("−");
         minusBtn.addActionListener(e -> {
@@ -484,7 +847,6 @@ public class ModernCafeUI extends JFrame {
         qtyPanel.add(plusBtn);
         itemRow.add(qtyPanel, BorderLayout.CENTER);
 
-        // Right: total and remove
         JPanel rightPanel = new JPanel(new BorderLayout(5, 0));
         JLabel totalPriceLabel = new JLabel(nf.format(product.getPrice() * qty));
         totalPriceLabel.setHorizontalAlignment(SwingConstants.RIGHT);
@@ -589,10 +951,12 @@ public class ModernCafeUI extends JFrame {
             String invoice = cartManager.generateInvoice();
             showInvoiceDialog(invoice);
 
-            // Update table label from cartManager if possible; fallback to spinner value
             try {
                 tableLabel.setText("Table: " + (int) tableSpinner.getValue());
             } catch (Exception ignored) {}
+
+            // update + persist analytics
+            updateAnalytics(cartManager.getGrandTotal());
 
             cartManager.clearCart();
             refreshCartUI();
@@ -607,8 +971,6 @@ public class ModernCafeUI extends JFrame {
             JOptionPane.showMessageDialog(this, "Please enter customer name.");
             return false;
         }
-
-        // Basic Indian phone validation (10 digits). Adjust as needed.
         if (!Pattern.matches("\\d{10}", p)) {
             JOptionPane.showMessageDialog(this, "Enter a valid 10-digit phone number.");
             return false;
@@ -636,105 +998,88 @@ public class ModernCafeUI extends JFrame {
     }
 
     private void showInvoiceDialog(String invoiceText) {
-    // ✅ Add shop details
-    String shopHeader =
-        "********** CLASSIC CAFE **********\n" +
-        "Potheri Road, Near SRM KTR\n" +
-        "Phone: +91 98765 43210\n" +
-        "GSTIN: 29ABCDE1234F1Z5\n" +
-        "----------------------------------\n";
+        String shopHeader =
+                "********** CLASSIC CAFE **********\n" +
+                        "Potheri Road, Near SRM KTR\n" +
+                        "Phone: +91 98765 43210\n" +
+                        "GSTIN: 29ABCDE1234F1Z5\n" +
+                        "----------------------------------\n";
+        String finalInvoiceText = shopHeader + invoiceText;
 
-    String finalInvoiceText = shopHeader + invoiceText;
+        JDialog invoiceDialog = new JDialog(this, "Invoice", true);
+        invoiceDialog.setSize(520, 780);
+        invoiceDialog.setLocationRelativeTo(this);
 
-    // Create dialog
-    JDialog invoiceDialog = new JDialog(this, "Invoice", true);
-    invoiceDialog.setSize(520, 780);
-    invoiceDialog.setLocationRelativeTo(this);
+        JTextArea invoiceArea = new JTextArea(finalInvoiceText);
+        invoiceArea.setEditable(false);
+        invoiceArea.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
+        invoiceArea.setBackground(new Color(240, 240, 240));
+        invoiceArea.setBorder(new EmptyBorder(20, 20, 20, 20));
 
-    // Invoice text area
-    JTextArea invoiceArea = new JTextArea(finalInvoiceText);
-    invoiceArea.setEditable(false);
-    invoiceArea.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
-    invoiceArea.setBackground(new Color(240, 240, 240));
-    invoiceArea.setBorder(new EmptyBorder(20, 20, 20, 20));
-
-    // ✅ Fake QR Panel
-    JPanel qrPanel = new JPanel() {
-        @Override
-        protected void paintComponent(Graphics g) {
-            super.paintComponent(g);
-            int size = 120;         // QR size
-            int cells = 20;         // number of squares per row
-            int cellSize = size / cells;
-            Random rand = new Random();
-
-            for (int x = 0; x < cells; x++) {
-                for (int y = 0; y < cells; y++) {
-                    if (rand.nextBoolean()) {
-                        g.setColor(Color.BLACK);
-                    } else {
-                        g.setColor(Color.WHITE);
+        JPanel qrPanel = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                super.paintComponent(g);
+                int size = 120, cells = 20, cellSize = size / cells;
+                Random rand = new Random();
+                for (int x = 0; x < cells; x++) {
+                    for (int y = 0; y < cells; y++) {
+                        g.setColor(rand.nextBoolean() ? Color.BLACK : Color.WHITE);
+                        g.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
                     }
-                    g.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
                 }
+                g.setColor(Color.BLACK);
+                g.drawRect(0, 0, size, size);
             }
-            g.setColor(Color.BLACK);
-            g.drawRect(0, 0, size, size); // border
-        }
-    };
-    qrPanel.setPreferredSize(new Dimension(130, 130));
+        };
+        qrPanel.setPreferredSize(new Dimension(130, 130));
 
-    // Buttons
-    JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 10));
-    buttonPanel.setBorder(new EmptyBorder(10, 10, 10, 10));
+        JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 10));
+        buttonPanel.setBorder(new EmptyBorder(10, 10, 10, 10));
 
-    JButton printBtn = createSecondaryButton("Print Receipt");
-    printBtn.addActionListener(e -> {
-        try {
-            invoiceArea.print();
-        } catch (Exception ex) {
-            JOptionPane.showMessageDialog(invoiceDialog, "Error printing: " + ex.getMessage());
-        }
-    });
+        JButton printBtn = createSecondaryButton("Print Receipt");
+        printBtn.addActionListener(e -> {
+            try { invoiceArea.print(); }
+            catch (Exception ex) { JOptionPane.showMessageDialog(invoiceDialog, "Error printing: " + ex.getMessage()); }
+        });
 
-    JButton saveBtn = createSecondaryButton("Save Receipt");
-    saveBtn.addActionListener(e -> saveInvoiceToFile(finalInvoiceText));
+        JButton saveBtn = createSecondaryButton("Save Receipt");
+        saveBtn.addActionListener(e -> saveInvoiceToFile(finalInvoiceText));
 
-    JButton closeBtn = createDangerButton("Close");
-    closeBtn.addActionListener(e -> invoiceDialog.dispose());
+        JButton closeBtn = createDangerButton("Close");
+        closeBtn.addActionListener(e -> invoiceDialog.dispose());
 
-    buttonPanel.add(printBtn);
-    buttonPanel.add(saveBtn);
-    buttonPanel.add(closeBtn);
+        buttonPanel.add(printBtn);
+        buttonPanel.add(saveBtn);
+        buttonPanel.add(closeBtn);
 
-    // ✅ Layout
-    JPanel centerPanel = new JPanel(new BorderLayout());
-    centerPanel.add(new JScrollPane(invoiceArea), BorderLayout.CENTER);
-    centerPanel.add(qrPanel, BorderLayout.SOUTH);
+        JPanel centerPanel = new JPanel(new BorderLayout());
+        centerPanel.add(new JScrollPane(invoiceArea), BorderLayout.CENTER);
+        centerPanel.add(qrPanel, BorderLayout.SOUTH);
 
-    invoiceDialog.add(centerPanel, BorderLayout.CENTER);
-    invoiceDialog.add(buttonPanel, BorderLayout.SOUTH);
-    invoiceDialog.setVisible(true);
-}
-private void saveInvoiceToFile(String invoiceText) {
-    JFileChooser fileChooser = new JFileChooser();
-    fileChooser.setDialogTitle("Save Invoice");
-    fileChooser.setSelectedFile(new File("invoice_" + System.currentTimeMillis() + ".txt"));
+        invoiceDialog.add(centerPanel, BorderLayout.CENTER);
+        invoiceDialog.add(buttonPanel, BorderLayout.SOUTH);
+        invoiceDialog.setVisible(true);
+    }
 
-    if (fileChooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
-        File file = fileChooser.getSelectedFile();
-        try (java.io.PrintWriter out = new java.io.PrintWriter(file)) {
-            out.println(invoiceText);
-            JOptionPane.showMessageDialog(this, "Invoice saved successfully!");
-        } catch (Exception ex) {
-            JOptionPane.showMessageDialog(this, "Error saving file: " + ex.getMessage());
+    private void saveInvoiceToFile(String invoiceText) {
+        JFileChooser fileChooser = new JFileChooser();
+        fileChooser.setDialogTitle("Save Invoice");
+        fileChooser.setSelectedFile(new File("invoice_" + System.currentTimeMillis() + ".txt"));
+
+        if (fileChooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
+            File file = fileChooser.getSelectedFile();
+            try (java.io.PrintWriter out = new java.io.PrintWriter(file)) {
+                out.println(invoiceText);
+                JOptionPane.showMessageDialog(this, "Invoice saved successfully!");
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(this, "Error saving file: " + ex.getMessage());
+            }
         }
     }
-}
-
 
     // -----------------------------
-    // Image Utils (with caching and HQ scaling)
+    // Image Utils
     // -----------------------------
     private ImageIcon loadImageIconCached(String imagePath, int w, int h) {
         if (imagePath == null || imagePath.isEmpty()) return null;
